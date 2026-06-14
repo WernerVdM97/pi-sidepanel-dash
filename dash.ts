@@ -13,12 +13,6 @@ export function est(s: string): number {
 	return Math.ceil(s.length / 4);
 }
 
-/** Strip ANSI escape sequences for measuring visible width. */
-const ANSI_RE = /\x1b\[[0-9;?=]*[A-Za-z]/g;
-export function visibleWidth(s: string): number {
-	return s.replace(ANSI_RE, "").length;
-}
-
 /** Format token count for display. */
 export function fmtTokens(n: number): string {
 	if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
@@ -63,6 +57,7 @@ export interface DashTuiUtils {
 		ellipsis?: string,
 		pad?: boolean,
 	) => string;
+	visibleWidth: (s: string) => number;
 }
 
 // ── Tool info ─────────────────────────────────────────────────────────────
@@ -90,6 +85,10 @@ export interface ToolSource {
 // ── DashComponent ─────────────────────────────────────────────────────────
 
 export class DashComponent {
+	/** Storage cap for tracked skills. Oldest evicted past this (the
+	 *  MAX_SKILLS in render is a display cap only, not a storage bound). */
+	private static readonly MAX_SKILL_ENTRIES = 300;
+
 	// ── State ─────────────────────────────────────────────────────────
 
 	goal = "";
@@ -163,6 +162,10 @@ export class DashComponent {
 			existing.explicit = existing.explicit || explicit;
 		} else {
 			this.skillEntries.push({ name, tokens, explicit });
+			// Evict oldest past the storage cap.
+			while (this.skillEntries.length > DashComponent.MAX_SKILL_ENTRIES) {
+				this.skillEntries.shift();
+			}
 		}
 	}
 
@@ -187,7 +190,7 @@ export class DashComponent {
 		)
 			return this.cachedLines;
 
-		const { truncateToWidth } = this.utils;
+		const { truncateToWidth, visibleWidth } = this.utils;
 		const th = this.theme ?? defaultTheme;
 		const lines: string[] = [];
 		// Wider bars: scale with width, min 12, max 30

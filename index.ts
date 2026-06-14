@@ -10,7 +10,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { DashComponent, est, type ThemeColors } from "./dash.ts";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -19,7 +19,7 @@ import * as os from "node:os";
 // ── Extension entry point ────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-	const dash = new DashComponent({ truncateToWidth });
+	const dash = new DashComponent({ truncateToWidth, visibleWidth });
 	let registered = false;
 
 	function registerTab(): void {
@@ -58,90 +58,117 @@ export default function (pi: ExtensionAPI) {
 		registered = false;
 		dash.reset();
 
-		// Set model info from context
-		if (ctx.model) {
-			dash.model = `${ctx.model.provider}/${ctx.model.id}`;
-			dash.contextWindow = ctx.model.contextWindow ?? 200_000;
-		}
+		// Register early so the framework can show the "Loading…" placeholder
+		// instead of a frozen view while replay (incl. SKILL.md reads) runs.
+		registerTab();
+		pi.events.emit("sidepanel:busy", {
+			tabId: "dash",
+			busy: true,
+			message: "replaying session…",
+		});
 
-		// Capture current thinking level (survives reconnect)
 		try {
-			dash.thinkingLevel = (pi as any).getThinkingLevel?.() ?? "off";
-		} catch {
-			// getThinkingLevel not available
-		}
+			// Set model info from context
+			if (ctx.model) {
+				dash.model = `${ctx.model.provider}/${ctx.model.id}`;
+				dash.contextWindow = ctx.model.contextWindow ?? 200_000;
+			}
 
-		dash.collectToolInfo(pi);
+			// Capture current thinking level (survives reconnect)
+			try {
+				dash.thinkingLevel = (pi as any).getThinkingLevel?.() ?? "off";
+			} catch {
+				// getThinkingLevel not available
+			}
 
-		// Replay replied token totals from session history
-		const autoSkills = new Set<string>();
-		try {
-			const entries = ctx.sessionManager.getEntries() as Array<{
-				type: string;
-				message?: {
-					role: string;
-					usage?: { input?: number; output?: number };
-					content?: Array<{ type: string; thinking?: string }>;
-				};
-			}>;
-			const capped = entries.slice(-100);
-			let totalThinking = 0;
-			let totalOutput = 0;
-			for (const e of capped) {
-				if (e.type !== "message") continue;
-				const m = e.message;
-				if (!m) continue;
-				if (m.role === "assistant") {
-					if (m.usage) {
-						const output = m.usage.output ?? 0;
-						totalOutput += output;
-					}
-					if (Array.isArray(m.content)) {
-						for (const block of m.content) {
-							if (
-								block.type === "thinking" &&
-								typeof (block as any).thinking === "string"
-							) {
-								totalThinking += est((block as any).thinking);
-							}
-							if (block.type === "toolCall" && (block as any).name === "read") {
-								const p = (block as any).arguments?.path;
-								if (p) {
-									const re = /\/skills\/([\w-]+)(?:\/SKILL)?\.md$/i;
-									const match = re.exec(p);
-									if (match) autoSkills.add(match[1]!);
+			dash.collectToolInfo(pi);
+
+			// Replay session history: replied token totals, plus which skills
+			// were auto-read (assistant `read` of a SKILL.md) vs explicitly
+			// invoked (a /skill:NAME expanded into a <skill name="…"> block in a
+			// user message — the same source of truth the skills tab uses).
+			const autoSkills = new Set<string>();
+			const explicitSet = new Set<string>();
+			try {
+				const entries = ctx.sessionManager.getEntries() as Array<{
+					type: string;
+					message?: {
+						role: string;
+						usage?: { input?: number; output?: number };
+						content?: Array<{
+							type: string;
+							thinking?: string;
+							text?: string;
+						}>;
+					};
+				}>;
+				const capped = entries.slice(-100);
+				let totalThinking = 0;
+				let totalOutput = 0;
+				for (const e of capped) {
+					if (e.type !== "message") continue;
+					const m = e.message;
+					if (!m) continue;
+					if (m.role === "user" && Array.isArray(m.content)) {
+						const userText = m.content
+							.filter((c) => c.type === "text")
+							.map((c) => c.text ?? "")
+							.join("");
+						const blockRe = /<skill name="([\w-]+)" location="[^"]*">/g;
+						let sb: RegExpExecArray | null;
+						while ((sb = blockRe.exec(userText)) !== null) {
+							explicitSet.add(sb[1]!);
+						}
+					} else if (m.role === "assistant") {
+						if (m.usage) {
+							const output = m.usage.output ?? 0;
+							totalOutput += output;
+						}
+						if (Array.isArray(m.content)) {
+							for (const block of m.content) {
+								if (
+									block.type === "thinking" &&
+									typeof (block as any).thinking === "string"
+								) {
+									totalThinking += est((block as any).thinking);
+								}
+								if (
+									block.type === "toolCall" &&
+									(block as any).name === "read"
+								) {
+									const p = (block as any).arguments?.path;
+									if (p) {
+										const re = /\/skills\/([\w-]+)(?:\/SKILL)?\.md$/i;
+										const match = re.exec(p);
+										if (match) autoSkills.add(match[1]!);
+									}
 								}
 							}
 						}
 					}
 				}
+				dash.replyThinking = totalThinking;
+				dash.replyOutput = totalOutput;
+				dash.replyOther = Math.max(0, totalOutput - totalThinking);
+			} catch {
+				// Replay failed
 			}
-			dash.replyThinking = totalThinking;
-			dash.replyOutput = totalOutput;
-			dash.replyOther = Math.max(0, totalOutput - totalThinking);
-		} catch {
-			// Replay failed
-		}
 
-		// Read skill names from manual-skills.json (written by skills tab)
-		// and add them in parallel — explicit first (priority), then auto.
-		let explicitSet = new Set<string>();
-		try {
-			const mp = path.join(os.homedir(), ".pi", "agent", "manual-skills.json");
-			explicitSet = new Set(JSON.parse(await fs.readFile(mp, "utf-8")));
-		} catch {}
-		const promises: Promise<void>[] = [];
-		for (const name of explicitSet) {
-			promises.push(addSkillFromDisk(name, true));
-		}
-		for (const name of autoSkills) {
-			if (!explicitSet.has(name)) {
-				promises.push(addSkillFromDisk(name, false));
+			// Add skills — explicit first (priority), then auto-only.
+			const promises: Promise<void>[] = [];
+			for (const name of explicitSet) {
+				promises.push(addSkillFromDisk(name, true));
 			}
+			for (const name of autoSkills) {
+				if (!explicitSet.has(name)) {
+					promises.push(addSkillFromDisk(name, false));
+				}
+			}
+			await Promise.all(promises);
+		} finally {
+			pi.events.emit("sidepanel:busy", { tabId: "dash", busy: false });
+			pi.events.emit("sidepanel:invalidate", { tabId: "dash" });
 		}
-		await Promise.all(promises);
-
-		registerTab();
 	});
 
 	// ── Before agent start — capture goal, system prompt ────────────

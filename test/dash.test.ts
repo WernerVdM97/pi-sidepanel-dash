@@ -10,11 +10,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DashComponent, est, fmtTokens, colorBarSegment } from "../dash.ts";
-import { truncateToWidth } from "./_harness/pi-tui-stub.mjs";
+import { truncateToWidth, visibleWidth } from "./_harness/pi-tui-stub.mjs";
 import { identityTheme } from "./_harness/fake-pi.ts";
 
 function makeDash(): DashComponent {
-	return new DashComponent({ truncateToWidth });
+	return new DashComponent({ truncateToWidth, visibleWidth });
 }
 
 // ── Pure helpers ──────────────────────────────────────────────────────────
@@ -107,6 +107,31 @@ describe("DashComponent state", () => {
 		);
 		assert.equal(dash.toolTokens.find((t) => t.name === "medium")!.active, true);
 		assert.equal(dash.toolTokens.find((t) => t.name === "large")!.active, false);
+	});
+
+	it("addSkillEntry dedups by name and updates tokens/explicit", () => {
+		const dash = makeDash();
+		dash.addSkillEntry("caveman", 100, false);
+		dash.addSkillEntry("caveman", 250, true);
+
+		assert.equal(dash.skillEntries.length, 1);
+		assert.equal(dash.skillEntries[0]!.tokens, 250, "keeps the larger estimate");
+		assert.equal(dash.skillEntries[0]!.explicit, true, "explicit upgrades");
+	});
+
+	it("caps skillEntries storage at 300, evicting oldest", () => {
+		const dash = makeDash();
+		for (let i = 0; i < 350; i++) dash.addSkillEntry(`skill-${i}`, i, false);
+
+		assert.equal(dash.skillEntries.length, 300, "bounded at the cap");
+		assert.ok(
+			!dash.skillEntries.some((s) => s.name === "skill-0"),
+			"oldest evicted",
+		);
+		assert.ok(
+			dash.skillEntries.some((s) => s.name === "skill-349"),
+			"newest retained",
+		);
 	});
 });
 

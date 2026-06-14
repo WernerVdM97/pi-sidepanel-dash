@@ -16,6 +16,7 @@ import * as os from "node:os";
 import * as fs from "node:fs/promises";
 import {
 	FakePi,
+	captureBusy,
 	captureRegistrations,
 	sessionCtx,
 } from "./_harness/fake-pi.ts";
@@ -26,8 +27,13 @@ const extension = (await import("../index.ts")).default;
 const MODEL = { provider: "anthropic", id: "claude", contextWindow: 200_000 };
 
 /** Boot the extension and return its registered component, with the
- *  framework's invalidate-on-event behavior emulated. */
-async function boot(pi: FakePi, ctx: Record<string, unknown> = {}) {
+ *  framework's invalidate-on-event behavior emulated. Optional session
+ *  `entries` feed the replay path on session_start. */
+async function boot(
+	pi: FakePi,
+	ctx: Record<string, unknown> = {},
+	entries: unknown[] = [],
+) {
 	const regs = captureRegistrations(pi);
 	extension(pi as any);
 	// Dash relies on the framework calling component.invalidate() when it
@@ -35,8 +41,24 @@ async function boot(pi: FakePi, ctx: Record<string, unknown> = {}) {
 	pi.events.on("sidepanel:invalidate", () =>
 		regs.at(-1)?.component.invalidate(),
 	);
-	await pi.fire("session_start", {}, sessionCtx([], { model: MODEL, ...ctx }));
+	await pi.fire("session_start", {}, sessionCtx(entries, { model: MODEL, ...ctx }));
 	return { regs, comp: regs[0].component };
+}
+
+/** A persisted user message carrying the expanded /skill: block. */
+function skillBlockEntry(name: string, location: string) {
+	return {
+		type: "message",
+		message: {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: `<skill name="${name}" location="${location}">\nbody\n</skill>`,
+				},
+			],
+		},
+	};
 }
 
 describe("registration", () => {
@@ -150,12 +172,6 @@ describe("lifecycle wiring", () => {
 // ── Skill display ───────────────────────────────────────────────────
 
 describe("skill display", () => {
-	const MANUAL_LOG = path.join(
-		os.homedir(),
-		".pi",
-		"agent",
-		"manual-skills.json",
-	);
 	const SKILL_MD = path.join(
 		os.homedir(),
 		".pi",
@@ -165,33 +181,28 @@ describe("skill display", () => {
 		"SKILL.md",
 	);
 
-	async function writeLogFile(names: string[]) {
-		await fs.mkdir(path.dirname(MANUAL_LOG), { recursive: true });
-		await fs.writeFile(MANUAL_LOG, JSON.stringify(names), "utf-8");
-	}
-
 	async function writeSkillMd(content: string) {
 		await fs.mkdir(path.dirname(SKILL_MD), { recursive: true });
 		await fs.writeFile(SKILL_MD, content, "utf-8");
 	}
 
 	async function cleanup() {
-		await fs.rm(MANUAL_LOG, { force: true });
 		await fs.rm(path.dirname(SKILL_MD), { recursive: true, force: true });
 	}
 
-	it("shows manually-invoked skills from disk log on session_start", async () => {
-		await writeLogFile(["caveman"]);
-		await writeSkillMd("x".repeat(4000)); // ~1.0K tokens
+	it("reconstructs explicit skills from the session <skill> block on replay", async () => {
+		await writeSkillMd("x".repeat(4000)); // ~1.0K tokens, read by addSkillFromDisk
 
 		try {
 			const pi = new FakePi();
-			const { comp } = await boot(pi);
+			const { comp } = await boot(pi, {}, [
+				skillBlockEntry("caveman", SKILL_MD),
+			]);
 			const lines: string[] = comp.render(60, 30);
 
 			assert.ok(
 				lines.some((l) => l.includes("/") && l.includes("caveman")),
-				"should show explicit /caveman skill",
+				"should show explicit /caveman skill from the replayed block",
 			);
 			assert.ok(
 				lines.some((l) => l.includes("1.0K")),
@@ -202,27 +213,53 @@ describe("skill display", () => {
 		}
 	});
 
-	it("shows skills after live /skill:name input (RED — no handler yet)", async () => {
-		const pi = new FakePi();
-		const { comp } = await boot(pi);
-
-		// No skills in render yet
-		let lines: string[] = comp.render(60, 30);
-		assert.ok(
-			!lines.some((l) => l.includes("/") && l.includes("caveman")),
-			"caveman should not be visible before input",
-		);
-
-		// Simulate the user typing /skill:caveman — the skills tab writes
-		// manual-skills.json. We write it directly here.
-		await writeLogFile(["caveman"]);
+	it("marks an auto-read SKILL.md from replay as ~ (not /)", async () => {
 		await writeSkillMd("x".repeat(4000));
 
 		try {
-			// The dash should react to the input event (currently it doesn't)
+			const pi = new FakePi();
+			const { comp } = await boot(pi, {}, [
+				{
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								name: "read",
+								arguments: { path: SKILL_MD },
+							},
+						],
+					},
+				},
+			]);
+			const skillLine = comp
+				.render(60, 30)
+				.find((l: string) => l.includes("caveman"));
+			assert.ok(skillLine, "should render the auto-read skill");
+			assert.ok(skillLine!.includes("~"), "auto-read → ~");
+			assert.ok(!skillLine!.includes("/"), "auto-read is not explicit");
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("shows skills after live /skill:name input", async () => {
+		await writeSkillMd("x".repeat(4000));
+
+		try {
+			const pi = new FakePi();
+			const { comp } = await boot(pi);
+
+			// Not visible before input.
+			let lines: string[] = comp.render(60, 30);
+			assert.ok(
+				!lines.some((l) => l.includes("/") && l.includes("caveman")),
+				"caveman should not be visible before input",
+			);
+
 			await pi.fire("input", { text: "/skill:caveman" }, {});
 			lines = comp.render(60, 30);
-
 			assert.ok(
 				lines.some((l) => l.includes("/") && l.includes("caveman")),
 				"should show explicit /caveman skill after live input",
@@ -230,5 +267,53 @@ describe("skill display", () => {
 		} finally {
 			await cleanup();
 		}
+	});
+});
+
+describe("busy + replay lifecycle", () => {
+	it("flags busy with a message during replay, then clears", async () => {
+		const pi = new FakePi();
+		const busy = captureBusy(pi);
+		await boot(pi);
+
+		assert.equal(busy.length, 2, "busy true then false");
+		assert.equal(busy[0].busy, true);
+		assert.equal(busy[0].tabId, "dash");
+		assert.equal(busy[0].message, "replaying session…");
+		assert.equal(busy[1].busy, false);
+		assert.equal(busy[1].tabId, "dash");
+	});
+
+	it("clears busy even when replay throws", async () => {
+		const pi = new FakePi();
+		const busy = captureBusy(pi);
+		// getEntries throwing exercises the catch; the finally must still clear.
+		await boot(pi, {
+			sessionManager: {
+				getEntries: () => {
+					throw new Error("boom");
+				},
+			},
+		});
+		assert.equal(busy.at(-1)?.busy, false, "busy cleared in finally");
+	});
+
+	it("reconstructs replied token totals from assistant usage on replay", async () => {
+		const pi = new FakePi();
+		const { comp } = await boot(pi, {}, [
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					usage: { output: 5000 },
+					content: [{ type: "thinking", thinking: "z".repeat(8000) }],
+				},
+			},
+		]);
+		const lines: string[] = comp.render(60, 30);
+		// output 5000 tokens, thinking est(8000)=2000 → Replied section present.
+		assert.ok(lines.some((l) => l.includes("Replied")), "Replied section shows");
+		assert.ok(lines.some((l) => l.includes("output")), "output row shows");
+		assert.ok(lines.some((l) => l.includes("thinking")), "thinking row shows");
 	});
 });
